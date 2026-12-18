@@ -1,0 +1,159 @@
+#!/usr/bin/env node
+"use strict";
+
+const fs = require("fs");
+const path = require("path");
+
+const SKILL_SPEC = {
+  "id": "108",
+  "slug": "tst-load-stress-soak-k6",
+  "title": "Performance, Load, Stress, and Soak Testing with k6",
+  "description": "Designs and executes k6 load, stress, spike, and soak tests with realistic traffic mixes, explicit SLO thresholds, think times, and bottleneck correlation against server metrics.",
+  "category": "Testing, Debugging & Quality",
+  "language": "en",
+  "nd30Compliant": false,
+  "inputsRequired": [
+    {
+      "field": "Target Environment",
+      "detail": "Dedicated staging base URL, auth tokens/pool, and confirmation it is safe to load."
+    },
+    {
+      "field": "SLOs and Thresholds",
+      "detail": "Target RPS, p95/p99 latency limits (ms), and maximum allowed error rate (%)."
+    },
+    {
+      "field": "Traffic Profile",
+      "detail": "Test type (smoke, load, stress, spike, or soak), stages, and endpoint distribution."
+    },
+    {
+      "field": "Test Data",
+      "detail": "CSV/JSON pool of valid user IDs, SKUs, or queries to avoid unrealistically hitting a single cached row."
+    }
+  ],
+  "workflowSteps": [
+    {
+      "stepTitle": "Verify Safety and Run a 1-VU Smoke Check",
+      "actions": [
+        "Confirm the target URL is an isolated non-production environment and server metrics dashboards are open.",
+        "Run k6 with 1 VU for 30 seconds to verify scripts, auth headers, and assertions succeed with 0% errors."
+      ]
+    },
+    {
+      "stepTitle": "Model Realistic Scenarios and Thresholds",
+      "actions": [
+        "Configure `stages` or `ramping-arrival-rate` executors for ramp-up, steady state, and ramp-down.",
+        "Set `thresholds` such as `http_req_failed: ['rate<0.01']` and `http_req_duration: ['p(95)<300']`, plus `check()` assertions on response bodies."
+      ]
+    },
+    {
+      "stepTitle": "Parameterize Inputs and Add Think Time",
+      "actions": [
+        "Load varied test records via `SharedArray` so DB/Redis caches experience realistic cardinality.",
+        "Include `sleep(random)` think time between user steps unless intentionally testing raw arrival-rate saturation."
+      ]
+    },
+    {
+      "stepTitle": "Execute Load/Stress/Soak and Correlate Bottlenecks",
+      "actions": [
+        "Run the load profile while watching DB active connections, GC pauses, CPU saturation, and pod autoscaling.",
+        "For soak tests, run at moderate load for an extended window to detect memory leaks or connection-pool drift."
+      ]
+    },
+    {
+      "stepTitle": "Produce Performance Report and Actionable Findings",
+      "actions": [
+        "Record achieved RPS, p50/p95/p99 latencies, error breakdown, and the exact saturation bottleneck.",
+        "Verify k6 exits with code 0 when all SLO thresholds pass, or non-zero when thresholds are breached."
+      ]
+    }
+  ],
+  "rules": [
+    "Little's Law Sanity Check: `Concurrency (VUs) = Throughput (RPS) * (ResponseTime + ThinkTime)`.",
+    "Threshold Gate: Every k6 script must define explicit `thresholds` so CI/CLI fails automatically on SLO breach.",
+    "Body Check Rule: Always validate response status AND expected payload fields; a fast 200 with an error JSON is still a failure."
+  ],
+  "pitfalls": [
+    "Using `constant-vus` without `sleep()`, accidentally DoSing the server with 10x expected RPS.",
+    "Hitting the same single ID in a loop, measuring only CDN/Redis cache hits instead of real DB queries.",
+    "Running k6 from an underpowered client machine that saturates its own CPU/ephemeral ports and misreports server latency."
+  ],
+  "checklist": [
+    "Versioned k6 script with `thresholds`, `check()` assertions, and `SharedArray` test data.",
+    "Clean 1-VU smoke run before full load execution.",
+    "Summary report with p50/p95/p99 latency, RPS, error rate, and server resource observations.",
+    "Identified bottleneck and concrete tuning or scaling recommendation."
+  ]
+};
+
+function buildTemplate() {
+  const tpl = {};
+  for (const item of SKILL_SPEC.inputsRequired) {
+    tpl[item.field] = "";
+  }
+  return tpl;
+}
+
+function validateInput(payload) {
+  const present = [];
+  const missing = [];
+  for (const item of SKILL_SPEC.inputsRequired) {
+    const val = payload[item.field];
+    if (val === undefined || val === null || String(val).trim() === "") missing.push(item.field);
+    else present.push(item.field);
+  }
+  const total = SKILL_SPEC.inputsRequired.length;
+  const score = total > 0 ? Math.round((present.length / total) * 1000) / 10 : 100;
+  return { slug: SKILL_SPEC.slug, ready: missing.length === 0, readinessPercent: score, presentFields: present, missingFields: missing };
+}
+
+function renderFullPlaybook(payload) {
+  const val = validateInput(payload || {});
+  const out = [
+    `# Playbook: [${SKILL_SPEC.id}] ${SKILL_SPEC.title}`,
+    `Ready: ${val.ready} (${val.readinessPercent}%)`,
+    "",
+    "## Steps",
+  ];
+  SKILL_SPEC.workflowSteps.forEach((s, i) => {
+    out.push(`${i + 1}. ${s.stepTitle}`);
+    s.actions.forEach((a) => out.push(`   - ${a}`));
+  });
+  out.push("", "## Rules");
+  SKILL_SPEC.rules.forEach((r) => out.push(`- ${r}`));
+  return out.join("\n");
+}
+
+function main() {
+  const args = process.argv.slice(2);
+  const tplIdx = args.indexOf("--template");
+  if (tplIdx !== -1 && args[tplIdx + 1]) {
+    const target = path.resolve(args[tplIdx + 1]);
+    fs.writeFileSync(target, JSON.stringify(buildTemplate(), null, 2) + "\n", "utf8");
+    console.log("Created template:", target);
+    return;
+  }
+  const valIdx = args.indexOf("--validate");
+  if (valIdx !== -1 && args[valIdx + 1]) {
+    const result = validateInput(JSON.parse(fs.readFileSync(path.resolve(args[valIdx + 1]), "utf8")));
+    console.log(JSON.stringify(result, null, 2));
+    if (!result.ready) process.exitCode = 2;
+    return;
+  }
+  if (args.includes("--checklist")) {
+    SKILL_SPEC.checklist.forEach((item, i) => console.log(`${i + 1}. [ ] ${item}`));
+    return;
+  }
+  console.log(JSON.stringify({
+    id: SKILL_SPEC.id,
+    slug: SKILL_SPEC.slug,
+    title: SKILL_SPEC.title,
+    category: SKILL_SPEC.category,
+    requiredFields: SKILL_SPEC.inputsRequired.map((x) => x.field),
+  }, null, 2));
+}
+
+if (require.main === module) {
+  main();
+}
+
+module.exports = { SKILL_SPEC, buildTemplate, validateInput };
